@@ -740,8 +740,8 @@ func extractDirectPathFromURL(url string) string {
 
 	pathPart := parts[1]
 
-	// Remove query parameters
-	pathPart = strings.SplitN(pathPart, "?", 2)[0]
+	// Keep the query parameters: the oh/oe signature is part of the direct
+	// path, and the CDN answers 403 without it.
 
 	// Create proper direct path format
 	return "/" + pathPart
