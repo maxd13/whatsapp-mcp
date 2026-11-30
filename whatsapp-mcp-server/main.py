@@ -12,7 +12,8 @@ from whatsapp import (
     send_message as whatsapp_send_message,
     send_file as whatsapp_send_file,
     send_audio_message as whatsapp_audio_voice_message,
-    download_media as whatsapp_download_media
+    download_media as whatsapp_download_media,
+    get_profile_picture as whatsapp_get_profile_picture
 )
 
 # Initialize FastMCP server
@@ -245,6 +246,26 @@ def download_media(message_id: str, chat_jid: str) -> Dict[str, Any]:
             "success": False,
             "message": "Failed to download media"
         }
+
+@mcp.tool()
+def get_profile_picture(recipient: str, preview: bool = False) -> Dict[str, Any]:
+    """Download the profile picture of a WhatsApp contact or group to a local file.
+
+    Useful to tell apart contacts that share the same name.
+
+    Args:
+        recipient: Phone number with country code but no + or other symbols, or a JID
+                   (e.g., "123456789@s.whatsapp.net" or a group JID like "123456789@g.us")
+        preview: If True, fetch the small thumbnail instead of the full-size image
+
+    Returns:
+        A dictionary containing success status, a status message, and the file path if successful
+    """
+    success, message, file_path = whatsapp_get_profile_picture(recipient, preview)
+    result = {"success": success, "message": message}
+    if file_path:
+        result["file_path"] = file_path
+    return result
 
 if __name__ == "__main__":
     # Initialize and run the server

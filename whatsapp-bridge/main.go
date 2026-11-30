@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"math/rand"
 	"net/http"
@@ -484,6 +485,77 @@ type DownloadMediaResponse struct {
 	Path     string `json:"path,omitempty"`
 }
 
+// ProfilePictureRequest represents the request body for fetching a profile picture
+type ProfilePictureRequest struct {
+	Recipient string `json:"recipient"`
+	Preview   bool   `json:"preview,omitempty"`
+}
+
+// ProfilePictureResponse represents the response for a profile picture request
+type ProfilePictureResponse struct {
+	Success   bool   `json:"success"`
+	Message   string `json:"message"`
+	JID       string `json:"jid,omitempty"`
+	PictureID string `json:"picture_id,omitempty"`
+	Path      string `json:"path,omitempty"`
+}
+
+// downloadProfilePicture fetches the profile picture of a user or group and saves it under store/profile_pictures.
+// Returns ("", "", nil) when the target has no picture (or hides it from us).
+func downloadProfilePicture(client *whatsmeow.Client, recipient string, preview bool) (jid types.JID, pictureID string, path string, err error) {
+	if strings.Contains(recipient, "@") {
+		jid, err = types.ParseJID(recipient)
+		if err != nil {
+			return jid, "", "", fmt.Errorf("error parsing JID: %v", err)
+		}
+	} else {
+		jid = types.JID{User: recipient, Server: types.DefaultUserServer}
+	}
+
+	info, err := client.GetProfilePictureInfo(context.Background(), jid, &whatsmeow.GetProfilePictureParams{Preview: preview})
+	if err != nil {
+		if err == whatsmeow.ErrProfilePictureNotSet || err == whatsmeow.ErrProfilePictureUnauthorized {
+			return jid, "", "", nil
+		}
+		return jid, "", "", fmt.Errorf("failed to get profile picture info: %v", err)
+	}
+	if info == nil {
+		return jid, "", "", nil
+	}
+
+	resp, err := http.Get(info.URL)
+	if err != nil {
+		return jid, "", "", fmt.Errorf("failed to download profile picture: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return jid, "", "", fmt.Errorf("failed to download profile picture: HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return jid, "", "", fmt.Errorf("failed to read profile picture: %v", err)
+	}
+
+	dir := filepath.Join("store", "profile_pictures")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return jid, "", "", fmt.Errorf("failed to create directory: %v", err)
+	}
+	suffix := ""
+	if preview {
+		suffix = "_preview"
+	}
+	name := strings.ReplaceAll(jid.ToNonAD().String(), "@", "_") + suffix + ".jpg"
+	localPath := filepath.Join(dir, name)
+	if err := os.WriteFile(localPath, data, 0644); err != nil {
+		return jid, "", "", fmt.Errorf("failed to save profile picture: %v", err)
+	}
+	absPath, err := filepath.Abs(localPath)
+	if err != nil {
+		absPath = localPath
+	}
+	return jid, info.ID, absPath, nil
+}
+
 // Store additional media info in the database
 func (store *MessageStore) StoreMediaInfo(id, chatJID, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64) error {
 	_, err := store.db.Exec(
@@ -771,6 +843,49 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			Message:  fmt.Sprintf("Successfully downloaded %s media", mediaType),
 			Filename: filename,
 			Path:     path,
+		})
+	})
+
+	// Handler for fetching profile pictures
+	http.HandleFunc("/api/profile-picture", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		var req ProfilePictureRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "Invalid request format", http.StatusBadRequest)
+			return
+		}
+		if req.Recipient == "" {
+			http.Error(w, "Recipient is required", http.StatusBadRequest)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+
+		jid, pictureID, path, err := downloadProfilePicture(client, req.Recipient, req.Preview)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(ProfilePictureResponse{Success: false, Message: err.Error()})
+			return
+		}
+		if path == "" {
+			json.NewEncoder(w).Encode(ProfilePictureResponse{
+				Success: false,
+				Message: "No profile picture set, or it is hidden by the contact's privacy settings",
+				JID:     jid.String(),
+			})
+			return
+		}
+
+		json.NewEncoder(w).Encode(ProfilePictureResponse{
+			Success:   true,
+			Message:   "Profile picture downloaded",
+			JID:       jid.String(),
+			PictureID: pictureID,
+			Path:      path,
 		})
 	})
 

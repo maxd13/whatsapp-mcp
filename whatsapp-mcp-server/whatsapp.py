@@ -765,3 +765,25 @@ def download_media(message_id: str, chat_jid: str) -> Optional[str]:
     except Exception as e:
         print(f"Unexpected error: {str(e)}")
         return None
+
+
+def get_profile_picture(recipient: str, preview: bool = False) -> Tuple[bool, str, Optional[str]]:
+    """Download a contact's or group's profile picture via the bridge.
+
+    Args:
+        recipient: Phone number with country code (no + or symbols) or a JID
+        preview: If True, fetch the small thumbnail instead of the full image
+
+    Returns:
+        (success, status message, local file path or None)
+    """
+    try:
+        url = f"{WHATSAPP_API_BASE_URL}/profile-picture"
+        response = requests.post(url, json={"recipient": recipient, "preview": preview})
+        try:
+            result = response.json()
+        except json.JSONDecodeError:
+            return False, f"Error: HTTP {response.status_code} - {response.text}", None
+        return result.get("success", False), result.get("message", "Unknown error"), result.get("path")
+    except requests.RequestException as e:
+        return False, f"Request error: {str(e)}", None
