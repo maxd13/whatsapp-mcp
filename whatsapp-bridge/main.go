@@ -187,7 +187,62 @@ func extractTextContent(msg *waProto.Message) string {
 		return extendedText.GetText()
 	}
 
-	// For now, we're ignoring non-text messages
+	// Unwrap container messages
+	if m := msg.GetEphemeralMessage().GetMessage(); m != nil {
+		return extractTextContent(m)
+	}
+	if m := msg.GetViewOnceMessage().GetMessage(); m != nil {
+		return extractTextContent(m)
+	}
+	if m := msg.GetDeviceSentMessage().GetMessage(); m != nil {
+		return extractTextContent(m)
+	}
+
+	// Business bot menus (buttons / lists / interactive / templates)
+	var parts []string
+	add := func(s string) {
+		if s = strings.TrimSpace(s); s != "" {
+			parts = append(parts, s)
+		}
+	}
+	if b := msg.GetButtonsMessage(); b != nil {
+		add(b.GetContentText())
+		add(b.GetFooterText())
+		for _, bt := range b.GetButtons() {
+			add("[botão] " + bt.GetButtonText().GetDisplayText())
+		}
+	}
+	if l := msg.GetListMessage(); l != nil {
+		add(l.GetTitle())
+		add(l.GetDescription())
+		add(l.GetFooterText())
+		for _, s := range l.GetSections() {
+			add("## " + s.GetTitle())
+			for _, r := range s.GetRows() {
+				add("[opção] " + r.GetTitle() + " " + r.GetDescription())
+			}
+		}
+	}
+	if im := msg.GetInteractiveMessage(); im != nil {
+		add(im.GetHeader().GetTitle())
+		add(im.GetBody().GetText())
+		add(im.GetFooter().GetText())
+		for _, bt := range im.GetNativeFlowMessage().GetButtons() {
+			add("[botão " + bt.GetName() + "] " + bt.GetButtonParamsJSON())
+		}
+	}
+	if t := msg.GetTemplateMessage().GetHydratedTemplate(); t != nil {
+		add(t.GetHydratedContentText())
+		add(t.GetHydratedFooterText())
+		for _, hb := range t.GetHydratedButtons() {
+			add("[botão] " + hb.GetQuickReplyButton().GetDisplayText() + hb.GetUrlButton().GetDisplayText() + hb.GetCallButton().GetDisplayText())
+		}
+	}
+	if len(parts) > 0 {
+		return strings.Join(parts, "\n")
+	}
+
+	// For now, we're ignoring other non-text messages
 	return ""
 }
 
