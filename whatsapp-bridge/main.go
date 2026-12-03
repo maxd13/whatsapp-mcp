@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"math/rand"
+	"mime"
 	"net/http"
 	"os"
 	"os/signal"
@@ -277,10 +278,21 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 			mediaType = whatsmeow.MediaVideo
 			mimeType = "video/quicktime"
 
+		// Other audio formats: sent as regular (non-voice-note) audio
+		case "mp3", "m4a", "aac", "wav", "flac", "opus":
+			mediaType = whatsmeow.MediaAudio
+			mimeType = map[string]string{
+				"mp3": "audio/mpeg", "m4a": "audio/mp4", "aac": "audio/aac",
+				"wav": "audio/wav", "flac": "audio/flac", "opus": "audio/ogg; codecs=opus",
+			}[fileExt]
+
 		// Document types (for any other file type)
 		default:
 			mediaType = whatsmeow.MediaDocument
-			mimeType = "application/octet-stream"
+			mimeType = mime.TypeByExtension("." + fileExt)
+			if mimeType == "" {
+				mimeType = "application/octet-stream"
+			}
 		}
 
 		// Upload media to WhatsApp servers
@@ -306,14 +318,15 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 			}
 		case whatsmeow.MediaAudio:
 			// Handle ogg audio files
-			var seconds uint32 = 30 // Default fallback
+			var seconds *uint32 // unknown for non-Ogg audio
 			var waveform []byte = nil
+			isVoiceNote := strings.Contains(mimeType, "ogg")
 
 			// Try to analyze the ogg file
 			if strings.Contains(mimeType, "ogg") {
 				analyzedSeconds, analyzedWaveform, err := analyzeOggOpus(mediaData)
 				if err == nil {
-					seconds = analyzedSeconds
+					seconds = proto.Uint32(analyzedSeconds)
 					waveform = analyzedWaveform
 				} else {
 					return false, fmt.Sprintf("Failed to analyze Ogg Opus file: %v", err)
@@ -330,8 +343,8 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 				FileEncSHA256: resp.FileEncSHA256,
 				FileSHA256:    resp.FileSHA256,
 				FileLength:    &resp.FileLength,
-				Seconds:       proto.Uint32(seconds),
-				PTT:           proto.Bool(true),
+				Seconds:       seconds,
+				PTT:           proto.Bool(isVoiceNote),
 				Waveform:      waveform,
 			}
 		case whatsmeow.MediaVideo:
@@ -348,6 +361,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		case whatsmeow.MediaDocument:
 			msg.DocumentMessage = &waProto.DocumentMessage{
 				Title:         proto.String(mediaPath[strings.LastIndex(mediaPath, "/")+1:]),
+				FileName:      proto.String(mediaPath[strings.LastIndex(mediaPath, "/")+1:]),
 				Caption:       proto.String(message),
 				Mimetype:      proto.String(mimeType),
 				URL:           &resp.URL,
