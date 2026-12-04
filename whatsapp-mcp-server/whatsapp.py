@@ -1,4 +1,5 @@
 import sqlite3
+import sys
 from datetime import datetime
 from dataclasses import dataclass
 from typing import Optional, List, Tuple
@@ -85,7 +86,7 @@ def get_sender_name(sender_jid: str) -> str:
             return sender_jid
         
     except sqlite3.Error as e:
-        print(f"Database error while getting sender name: {e}")
+        print(f"Database error while getting sender name: {e}", file=sys.stderr)
         return sender_jid
     finally:
         if 'conn' in locals():
@@ -108,7 +109,7 @@ def format_message(message: Message, show_chat_info: bool = True) -> None:
         sender_name = get_sender_name(message.sender) if not message.is_from_me else "Me"
         output += f"From: {sender_name}: {content_prefix}{message.content}\n"
     except Exception as e:
-        print(f"Error formatting message: {e}")
+        print(f"Error formatting message: {e}", file=sys.stderr)
     return output
 
 def format_messages_list(messages: List[Message], show_chat_info: bool = True) -> None:
@@ -216,7 +217,7 @@ def list_messages(
         return format_messages_list(result, show_chat_info=True)    
         
     except sqlite3.Error as e:
-        print(f"Database error: {e}")
+        print(f"Database error: {e}", file=sys.stderr)
         return []
     finally:
         if 'conn' in locals():
@@ -309,7 +310,7 @@ def get_message_context(
         )
         
     except sqlite3.Error as e:
-        print(f"Database error: {e}")
+        print(f"Database error: {e}", file=sys.stderr)
         raise
     finally:
         if 'conn' in locals():
@@ -329,14 +330,16 @@ def list_chats(
         cursor = conn.cursor()
         
         # Build base query
-        query_parts = ["""
+        last_cols = (
+            "messages.content, messages.sender, messages.is_from_me"
+            if include_last_message else "NULL, NULL, NULL"
+        )
+        query_parts = [f"""
             SELECT 
                 chats.jid,
                 chats.name,
                 chats.last_message_time,
-                messages.content as last_message,
-                messages.sender as last_sender,
-                messages.is_from_me as last_is_from_me
+                {last_cols}
             FROM chats
         """]
         
@@ -383,49 +386,88 @@ def list_chats(
         return result
         
     except sqlite3.Error as e:
-        print(f"Database error: {e}")
+        print(f"Database error: {e}", file=sys.stderr)
         return []
     finally:
         if 'conn' in locals():
             conn.close()
 
 
+WHATSAPP_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'whatsapp.db')
+
+
 def search_contacts(query: str) -> List[Contact]:
-    """Search contacts by name or phone number."""
+    """Search contacts by name or phone number.
+
+    Matches chat names/JIDs in the message store and, when available, the names
+    WhatsApp knows for each contact (address-book name, business name, push name),
+    for both phone-number and LID forms of a JID.
+    """
+    pattern = f"%{query}%"
+    found = {}  # jid -> name
+
     try:
         conn = sqlite3.connect(MESSAGES_DB_PATH)
-        cursor = conn.cursor()
-        
-        # Split query into characters to support partial matching
-        search_pattern = '%' +query + '%'
-        
-        cursor.execute("""
-            SELECT DISTINCT 
-                jid,
-                name
-            FROM chats
-            WHERE 
-                (LOWER(name) LIKE LOWER(?) OR LOWER(jid) LIKE LOWER(?))
-                AND jid NOT LIKE '%@g.us'
-            ORDER BY name, jid
-            LIMIT 50
-        """, (search_pattern, search_pattern))
-        
-        contacts = cursor.fetchall()
-        
-        result = []
-        for contact_data in contacts:
-            contact = Contact(
-                phone_number=contact_data[0].split('@')[0],
-                name=contact_data[1],
-                jid=contact_data[0]
-            )
-            result.append(contact)
-            
-        return result
-        
+        cur = conn.cursor()
+        for jid, name in cur.execute("""
+            SELECT jid, name FROM chats
+            WHERE (LOWER(name) LIKE LOWER(?) OR LOWER(jid) LIKE LOWER(?))
+              AND jid NOT LIKE '%@g.us'
+        """, (pattern, pattern)):
+            found[jid] = name
+
+        if os.path.exists(WHATSAPP_DB_PATH):
+            wa = sqlite3.connect(f"file:{WHATSAPP_DB_PATH}?mode=ro", uri=True)
+            wcur = wa.cursor()
+            rows = wcur.execute("""
+                SELECT their_jid,
+                       COALESCE(NULLIF(full_name,''), NULLIF(first_name,''),
+                                NULLIF(business_name,''), NULLIF(push_name,'')) AS best
+                FROM whatsmeow_contacts
+                WHERE LOWER(COALESCE(full_name,'')) LIKE LOWER(?)
+                   OR LOWER(COALESCE(first_name,'')) LIKE LOWER(?)
+                   OR LOWER(COALESCE(business_name,'')) LIKE LOWER(?)
+                   OR LOWER(COALESCE(push_name,'')) LIKE LOWER(?)
+                   OR their_jid LIKE ?
+            """, (pattern,) * 5).fetchall()
+            for their_jid, best in rows:
+                user, _, server = their_jid.partition('@')
+                candidates = [their_jid]
+                if server == 'lid':
+                    r = wcur.execute("SELECT pn FROM whatsmeow_lid_map WHERE lid = ?", (user,)).fetchone()
+                    if r:
+                        candidates.append(f"{r[0]}@s.whatsapp.net")
+                elif server == 's.whatsapp.net':
+                    r = wcur.execute("SELECT lid FROM whatsmeow_lid_map WHERE pn = ?", (user,)).fetchone()
+                    if r:
+                        candidates.append(f"{r[0]}@lid")
+                # Prefer JIDs that have an existing chat; otherwise keep the phone-number JID
+                existing = [c for c in candidates
+                            if cur.execute("SELECT 1 FROM chats WHERE jid = ?", (c,)).fetchone()]
+                for c in (existing or [c for c in candidates if c.endswith('@s.whatsapp.net')] or candidates[:1]):
+                    found[c] = best or found.get(c)
+            wa.close()
+
+        def phone_of(jid: str) -> str:
+            user, _, server = jid.partition('@')
+            if server == 'lid' and os.path.exists(WHATSAPP_DB_PATH):
+                wa = sqlite3.connect(f"file:{WHATSAPP_DB_PATH}?mode=ro", uri=True)
+                try:
+                    r = wa.execute("SELECT pn FROM whatsmeow_lid_map WHERE lid = ?", (user,)).fetchone()
+                finally:
+                    wa.close()
+                if r:
+                    return r[0]
+            return user
+
+        result = [
+            Contact(phone_number=phone_of(jid), name=name, jid=jid)
+            for jid, name in sorted(found.items(), key=lambda kv: ((kv[1] or '').lower(), kv[0]))
+        ]
+        return result[:50]
+
     except sqlite3.Error as e:
-        print(f"Database error: {e}")
+        print(f"Database error: {e}", file=sys.stderr)
         return []
     finally:
         if 'conn' in locals():
@@ -476,7 +518,7 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Chat]:
         return result
         
     except sqlite3.Error as e:
-        print(f"Database error: {e}")
+        print(f"Database error: {e}", file=sys.stderr)
         return []
     finally:
         if 'conn' in locals():
@@ -525,7 +567,7 @@ def get_last_interaction(jid: str) -> str:
         return format_message(message)
         
     except sqlite3.Error as e:
-        print(f"Database error: {e}")
+        print(f"Database error: {e}", file=sys.stderr)
         return None
     finally:
         if 'conn' in locals():
@@ -573,7 +615,7 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]
         )
         
     except sqlite3.Error as e:
-        print(f"Database error: {e}")
+        print(f"Database error: {e}", file=sys.stderr)
         return None
     finally:
         if 'conn' in locals():
@@ -616,7 +658,7 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
         )
         
     except sqlite3.Error as e:
-        print(f"Database error: {e}")
+        print(f"Database error: {e}", file=sys.stderr)
         return None
     finally:
         if 'conn' in locals():
@@ -747,23 +789,23 @@ def download_media(message_id: str, chat_jid: str) -> Optional[str]:
             result = response.json()
             if result.get("success", False):
                 path = result.get("path")
-                print(f"Media downloaded successfully: {path}")
+                print(f"Media downloaded successfully: {path}", file=sys.stderr)
                 return path
             else:
-                print(f"Download failed: {result.get('message', 'Unknown error')}")
+                print(f"Download failed: {result.get('message', 'Unknown error')}", file=sys.stderr)
                 return None
         else:
-            print(f"Error: HTTP {response.status_code} - {response.text}")
+            print(f"Error: HTTP {response.status_code} - {response.text}", file=sys.stderr)
             return None
             
     except requests.RequestException as e:
-        print(f"Request error: {str(e)}")
+        print(f"Request error: {str(e)}", file=sys.stderr)
         return None
     except json.JSONDecodeError:
-        print(f"Error parsing response: {response.text}")
+        print(f"Error parsing response: {response.text}", file=sys.stderr)
         return None
     except Exception as e:
-        print(f"Unexpected error: {str(e)}")
+        print(f"Unexpected error: {str(e)}", file=sys.stderr)
         return None
 
 
