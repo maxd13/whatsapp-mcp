@@ -727,13 +727,18 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 		return false, "", "", "", fmt.Errorf("not a media message")
 	}
 
-	// Create directory for the chat if it doesn't exist
-	if err := os.MkdirAll(chatDir, 0755); err != nil {
-		return false, "", "", "", fmt.Errorf("failed to create chat directory: %v", err)
+	// Each message gets its own directory. Stored filenames are not unique: received
+	// images/videos/audio are named after the second they arrived, so several media
+	// received in the same second share a name, and documents keep the sender's name.
+	// Keying the path on the message ID keeps one message's file from being served
+	// for another, while documents keep their original filename.
+	msgDir := filepath.Join(chatDir, safePathComponent(messageID, "message"))
+	if err := os.MkdirAll(msgDir, 0755); err != nil {
+		return false, "", "", "", fmt.Errorf("failed to create media directory: %v", err)
 	}
 
 	// Generate a local path for the file
-	localPath = fmt.Sprintf("%s/%s", chatDir, filename)
+	localPath = filepath.Join(msgDir, safePathComponent(filename, mediaType))
 
 	// Get absolute path
 	absPath, err := filepath.Abs(localPath)
@@ -795,6 +800,23 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 
 	fmt.Printf("Successfully downloaded %s media to %s (%d bytes)\n", mediaType, absPath, len(mediaData))
 	return true, mediaType, filename, absPath, nil
+}
+
+// safePathComponent turns a message ID or sender-supplied filename into a single,
+// harmless path element (no directory separators, no "." or ".."), falling back
+// to the given name when nothing usable is left.
+func safePathComponent(name, fallback string) string {
+	name = strings.Map(func(r rune) rune {
+		if r == '/' || r == '\\' || r == 0 || r < 0x20 {
+			return '_'
+		}
+		return r
+	}, strings.TrimSpace(name))
+	name = strings.Trim(name, ". ")
+	if name == "" {
+		return fallback
+	}
+	return name
 }
 
 // Extract direct path from a WhatsApp media URL
